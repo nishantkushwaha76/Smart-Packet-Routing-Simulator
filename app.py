@@ -1,4 +1,4 @@
-from ai.ml_model import predict_best_algorithm
+from ai.ml_model import predict_best_algorithm, get_model_accuracy
 import streamlit as st
 import matplotlib.pyplot as plt
 import matplotlib.cm as cm
@@ -8,6 +8,7 @@ import time
 
 from models.topology_generator import create_topology
 from simulation.congestion_engine import apply_congestion
+from simulation.failure_engine import disable_link, get_all_edges   # FIX #4
 from algorithms.routing_algorithms import (
     compute_selected_path,
     compute_multipath,
@@ -21,17 +22,22 @@ st.set_page_config(layout="wide")
 st.title("🚀 Smart Packet Routing Simulator")
 
 # ======================================
-# SESSION STATE (Stable Layout + Congestion)
+# SESSION STATE
 # ======================================
 
 if "graph_pos" not in st.session_state:
     st.session_state.graph_pos = None
 
-if "congestion_applied" not in st.session_state:
-    st.session_state.congestion_applied = False
+
+if "last_congestion" not in st.session_state:
+    st.session_state.last_congestion = -1   
+
+
+if "disabled_edges" not in st.session_state:
+    st.session_state.disabled_edges = []
 
 # ======================================
-# SIDEBAR CONTROLS
+# SIDEBAR — SIMULATION CONTROLS
 # ======================================
 
 st.sidebar.header("⚙ Simulation Controls")
@@ -58,13 +64,17 @@ if st.sidebar.button("🔄 Reset Network"):
 
 G = create_topology(topology_choice)
 
-# Apply congestion only once
-if not st.session_state.congestion_applied:
-    apply_congestion(G, congestion_level)
-    st.session_state.congestion_applied = True
 
-# Lock graph layout
-# Recalculate layout if topology changes
+if st.session_state.last_congestion != congestion_level:
+    apply_congestion(G, congestion_level)
+    st.session_state.last_congestion = congestion_level
+
+
+for u, v in st.session_state.disabled_edges:
+    if G.has_edge(u, v):
+        G.remove_edge(u, v)
+
+
 if (
     "graph_pos" not in st.session_state
     or "last_topology" not in st.session_state
@@ -72,14 +82,43 @@ if (
 ):
     st.session_state.graph_pos = nx.spring_layout(G, seed=42)
     st.session_state.last_topology = topology_choice
+    st.session_state.disabled_edges = []   
 
 pos = st.session_state.graph_pos
-
-
 nodes = list(G.nodes())
 
 source = st.sidebar.selectbox("Source", nodes)
 destination = st.sidebar.selectbox("Destination", nodes)
+
+# ======================================
+# FIX #4 — LINK FAILURE SIMULATION SIDEBAR
+# ======================================
+
+st.sidebar.markdown("---")
+st.sidebar.subheader("🔴 Simulate Link Failure")
+
+all_edges = get_all_edges(G)
+edge_labels = [f"{u} ↔ {v}" for u, v in all_edges]
+
+if edge_labels:
+    edge_to_fail = st.sidebar.selectbox("Select Link to Disable", edge_labels)
+
+    if st.sidebar.button("❌ Fail Selected Link"):
+        u, v = edge_to_fail.replace(" ", "").split("↔")
+        if (u, v) not in st.session_state.disabled_edges and \
+           (v, u) not in st.session_state.disabled_edges:
+            st.session_state.disabled_edges.append((u, v))
+            disable_link(G, u, v)
+            st.sidebar.warning(f"Link {u} ↔ {v} disabled!")
+        else:
+            st.sidebar.info(f"Link {u} ↔ {v} is already disabled.")
+
+    if st.session_state.disabled_edges:
+        st.sidebar.markdown("**Disabled Links:**")
+        for u, v in st.session_state.disabled_edges:
+            st.sidebar.error(f"✖ {u} ↔ {v}")
+else:
+    st.sidebar.info("No links available to disable.")
 
 # ======================================
 # MAIN EXECUTION
@@ -116,21 +155,20 @@ if source != destination:
                 ax=ax
             )
 
-            edge_labels = {
+            edge_labels_map = {
                 (u, v): round(G[u][v]["weight"], 2)
                 for u, v in G.edges()
             }
 
             nx.draw_networkx_edge_labels(
                 G, pos,
-                edge_labels=edge_labels,
+                edge_labels=edge_labels_map,
                 font_size=9,
                 ax=ax
             )
 
             if path:
                 path_edges = list(zip(path, path[1:]))
-
                 nx.draw_networkx_edges(
                     G, pos,
                     edgelist=path_edges,
@@ -148,13 +186,21 @@ if source != destination:
                     ax=ax
                 )
 
+            
+            sm = plt.cm.ScalarMappable(
+                cmap=cm.Reds,
+                norm=plt.Normalize(vmin=0, vmax=10)
+            )
+            sm.set_array([])
+            plt.colorbar(sm, ax=ax, label="Congestion Level", shrink=0.7)
+
             return fig
 
         placeholder = st.empty()
         placeholder.pyplot(draw_graph())
 
         if path:
-            st.success(f"Selected Path: {' → '.join(path)}")
+            st.success(f"✅ Selected Path: {' → '.join(path)}")
             st.metric("Path Cost", round(cost, 2))
 
             if st.button("▶ Animate Packet Flow"):
@@ -164,7 +210,7 @@ if source != destination:
                 st.success("Packet Delivered Successfully 🚀")
 
         else:
-            st.error("No Path Found")
+            st.error("❌ No Path Found — try re-enabling a failed link or changing topology.")
 
     # ======================================
     # DASHBOARD + AI + ML
@@ -176,7 +222,7 @@ if source != destination:
 
         if path:
 
-            delay = cost * 5
+            delay      = cost * 5
             throughput = max(100 - congestion_level * 5, 10)
             reliability = max(0, 100 - congestion_level * 5)
 
@@ -190,7 +236,6 @@ if source != destination:
                 reliability * 0.3 +
                 max(0, (100 - delay)) * 0.3
             )
-
             health_score = max(0, min(health_score, 100))
 
             st.progress(int(health_score))
@@ -228,7 +273,7 @@ if source != destination:
             st.info(f"Reason: {reason}")
 
         # -------------------------
-        # 🤖 ML Prediction
+        # ML Prediction  (FIX #1)
         # -------------------------
 
         st.markdown("### 🤖 ML-Based Prediction")
@@ -243,15 +288,23 @@ if source != destination:
             G[u][v]["bandwidth"] for u, v in G.edges()
         ) / len(G.edges())
 
-        ml_prediction = predict_best_algorithm(
+        
+        ml_prediction, confidence = predict_best_algorithm(
             num_nodes,
             congestion_level,
             avg_latency,
             avg_bandwidth
         )
 
-        st.success(f"ML Model Suggests: {ml_prediction}")
-        st.info("Prediction based on network size, congestion, latency & bandwidth.")
+        st.success(f"ML Model Suggests: **{ml_prediction}**")
+        st.caption(f"Model Confidence: {confidence}%")
+        st.progress(int(confidence))
+
+        model_acc = get_model_accuracy()
+        st.info(
+            f"Prediction based on: network size, congestion, latency & bandwidth.\n\n"
+            f"Model Accuracy: **{model_acc}%** (RandomForest · 60 training samples)"
+        )
 
     # ======================================
     # MULTIPATH (ECMP)
@@ -260,9 +313,7 @@ if source != destination:
     st.markdown("---")
     st.subheader("🔀 Multipath Load Balancing (ECMP)")
 
-    path1, cost1, path2, cost2 = compute_multipath(
-        G, source, destination
-    )
+    path1, cost1, path2, cost2 = compute_multipath(G, source, destination)
 
     if path1:
         st.write("Primary Path:", " → ".join(path1), "| Cost:", round(cost1, 2))
@@ -274,7 +325,7 @@ if source != destination:
             max(100 - congestion_level * 5, 10) * 2
         )
     else:
-        st.warning("Multipath not available")
+        st.warning("Multipath not available for current topology/path.")
 
     # ======================================
     # ROUTING TABLE
@@ -298,7 +349,7 @@ if source != destination:
     st.dataframe(df_table)
 
     # ======================================
-    # EXPORT
+    # EXPORT  
     # ======================================
 
     st.markdown("---")
@@ -310,6 +361,8 @@ if source != destination:
             source,
             destination,
             path,
-            cost
+            cost,
+            results=results,
+            congestion_level=congestion_level
         )
-        st.success("PDF Generated Successfully!")
+        st.success("✅ PDF Generated → routing_report.pdf")
